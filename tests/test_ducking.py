@@ -10,6 +10,7 @@ import dataclasses
 import json
 import logging
 import math
+import os
 import signal
 import threading
 import time
@@ -207,7 +208,16 @@ def wait_until(condition, timeout: float, message: str) -> None:
 def make_engine(sessions=(), cfg: Config | None = None, clock: FakeClock | None = None, **kwargs):
     clock = clock or FakeClock()
     enumerator = FakeEnumerator(*sessions)
-    engine = DuckEngine(cfg or Config(), session_enumerator=enumerator, mic=False, clock=clock, **kwargs)
+    effective_cfg = cfg if cfg is not None else Config(trigger_mode="always_vad")
+    capture_enumerator = kwargs.pop("capture_enumerator", lambda: [])
+    engine = DuckEngine(
+        effective_cfg,
+        session_enumerator=enumerator,
+        capture_enumerator=capture_enumerator,
+        mic=False,
+        clock=clock,
+        **kwargs,
+    )
     return engine, enumerator, clock
 
 
@@ -507,7 +517,7 @@ def test_process_filter_music_only_vs_all_audio():
     sessions = [spotify, chrome, python, teams, game, paused]
     untouched = (python, teams, paused)
 
-    music_only, _, clock = make_engine(sessions, Config(mode="music_only"))
+    music_only, _, clock = make_engine(sessions, Config(mode="music_only", trigger_mode="always_vad"))
     assert {s.name for s in sessions if music_only.controller.should_control(s.name, s.active)} == {
         "spotify.exe",
         "chrome.exe",
@@ -518,7 +528,7 @@ def test_process_filter_music_only_vs_all_audio():
     assert chrome.volume == pytest.approx(0.15, abs=1e-9)
     assert all(s.set_calls == [] for s in untouched)
 
-    all_audio, _, clock2 = make_engine(sessions, Config(mode="all_audio"))
+    all_audio, _, clock2 = make_engine(sessions, Config(mode="all_audio", trigger_mode="always_vad"))
     assert {s.name for s in sessions if all_audio.controller.should_control(s.name, s.active)} == {
         "spotify.exe",
         "chrome.exe",
@@ -730,6 +740,7 @@ def test_config_invalid_values_fall_back_to_defaults_with_warnings(tmp_path):
             {
                 "enabled": "yes",
                 "mode": "loud",
+                "trigger_mode": "invalid",
                 "duck_ratio": 1.5,
                 "attack_ms": -5,
                 "release_delay_ms": "x",
@@ -737,6 +748,7 @@ def test_config_invalid_values_fall_back_to_defaults_with_warnings(tmp_path):
                 "rms_threshold": 2,
                 "voice_band_ratio_min": -0.1,
                 "music_processes": "chrome.exe",
+                "ignore_capture_processes": "hex.exe",
                 "unknown_key": 42,
                 "duck_ratio_nan": None,
             }
@@ -745,9 +757,11 @@ def test_config_invalid_values_fall_back_to_defaults_with_warnings(tmp_path):
     )
     loaded, warnings = Config.load(path)
     assert loaded == Config()
-    assert len(warnings) == 9
+    assert len(warnings) == 11
     assert any("duck_ratio=1.5" in w for w in warnings)
     assert any(w.startswith("mode=") for w in warnings)
+    assert any(w.startswith("trigger_mode=") for w in warnings)
+    assert any(w.startswith("ignore_capture_processes=") for w in warnings)
     assert not hasattr(loaded, "unknown_key")
 
 
@@ -769,6 +783,7 @@ def test_shipped_config_json_matches_specification():
     assert raw == {
         "enabled": True,
         "mode": "music_only",
+        "trigger_mode": "mic_in_use",
         "duck_ratio": 0.25,
         "attack_ms": 120,
         "release_delay_ms": 1500,
@@ -783,10 +798,12 @@ def test_shipped_config_json_matches_specification():
             "python.exe", "pythonw.exe", "Teams.exe", "Zoom.exe", "WeChat.exe",
             "DingTalk.exe", "Feishu.exe", "wemeetapp.exe", "Discord.exe",
         ],
+        "ignore_capture_processes": [],
     }
     assert list(raw) == [
-        "enabled", "mode", "duck_ratio", "attack_ms", "release_delay_ms", "release_ms",
+        "enabled", "mode", "trigger_mode", "duck_ratio", "attack_ms", "release_delay_ms", "release_ms",
         "rms_threshold", "voice_band_ratio_min", "music_processes", "exclude_processes",
+        "ignore_capture_processes",
     ]
     cfg, warnings = Config.load(PROJECT_ROOT / "config.json")
     assert cfg == Config()
@@ -939,7 +956,7 @@ def test_threads_keep_com_on_control_thread_and_capture_retries(monkeypatch):
     monkeypatch.setattr(ae.DuckEngine, "MIC_RETRY_S", 0.3)
 
     # 默认枚举器 + 默认 COM 路径，但 sounddevice / comtypes / pycaw 全是假的
-    engine = DuckEngine(Config())
+    engine = DuckEngine(Config(trigger_mode="always_vad"))
     engine.start()
     try:
         wait_until(
@@ -978,7 +995,11 @@ def test_capture_watchdog_reopens_a_stream_that_stopped_delivering(monkeypatch):
     monkeypatch.setattr(ae, "_sounddevice", sd)
     monkeypatch.setattr(ae.DuckEngine, "MIC_WATCHDOG_S", 0.3)
     monkeypatch.setattr(ae.DuckEngine, "MIC_RETRY_S", 0.1)
-    engine = DuckEngine(Config(), session_enumerator=FakeEnumerator())
+    engine = DuckEngine(
+        Config(trigger_mode="always_vad"),
+        session_enumerator=FakeEnumerator(),
+        capture_enumerator=lambda: [],
+    )
     engine.start()
     try:
         wait_until(lambda: len(sd.streams) == 1, 3.0, "采集线程应打开第一个流")
@@ -1118,3 +1139,116 @@ def test_vad_only_advances_once_per_new_audio_frame():
     clock.advance(0.01)
     engine.push_features(*VOICE)
     assert engine.step()[0] is State.DUCKING
+
+
+def test_low_frequency_hum_does_not_inflate_noise_floor_or_block_speech():
+    music = FakeSession("QQMusic.exe", 1, 1.0)
+    engine, _, clock = make_engine([music])
+    # 模拟本机 Realtek 麦强低频底噪（0-300Hz 占比高、300-3400Hz 仅 0.15）
+    for _ in range(40):
+        state, _ = tick(engine, clock, (0.0034, 0.15), dt=0.03)
+        assert state is State.IDLE
+    assert engine._noise.floor < 0.002
+    assert music.set_calls == []
+
+    # 轻声说话仍应触发压低并将音量压到 0.25
+    ducked = False
+    for _ in range(30):
+        state, _ = tick(engine, clock, (0.0055, 0.55), dt=0.03)
+        if state is State.HOLD:
+            ducked = True
+    assert ducked
+    assert music.volume == pytest.approx(0.25, abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# 14. 仅在软件占用麦克风时触发（mic_in_use 模式）
+# ---------------------------------------------------------------------------
+
+
+def test_mic_in_use_ducks_only_when_non_ignored_app_captures():
+    music = FakeSession("QQMusic.exe", 1, 1.0)
+    captures: list[ae.CaptureSession] = []
+    clock = FakeClock()
+    engine = DuckEngine(
+        Config(trigger_mode="mic_in_use", ignore_capture_processes=["hex.exe"]),
+        session_enumerator=FakeEnumerator(music),
+        capture_enumerator=lambda: list(captures),
+        mic=False,
+        clock=clock,
+    )
+
+    # 1. 空闲 / 仅 hex.exe(忽略) / 仅本进程 / 未激活会话 -> 都不压低
+    captures.extend([
+        ae.CaptureSession(pid=0, name="", active=True),
+        ae.CaptureSession(pid=75716, name="hex.exe", active=True),
+        ae.CaptureSession(pid=os.getpid(), name="python.exe", active=True),
+        ae.CaptureSession(pid=64820, name="antigravity.exe", active=False),
+    ])
+    for _ in range(10):
+        clock.advance(0.05)
+        state, _ = engine.step()
+        assert state is State.IDLE
+    assert engine.active_capturers == ()
+    assert music.set_calls == []
+
+    # 2. Antigravity.exe 激活麦克风 -> 平滑压低到 0.25
+    captures[-1] = ae.CaptureSession(pid=64820, name="antigravity.exe", active=True)
+    for _ in range(12):
+        clock.advance(0.05)
+        state, _ = engine.step()
+    assert state is State.HOLD
+    assert engine.active_capturers == ("antigravity.exe",)
+    assert music.volume == pytest.approx(0.25, abs=1e-9)
+
+    # 3. 释放麦克风 -> 静默保持 1500ms + 恢复 600ms 后回到原音量 1.0
+    captures[-1] = ae.CaptureSession(pid=64820, name="antigravity.exe", active=False)
+    for _ in range(60):
+        clock.advance(0.05)
+        state, _ = engine.step()
+        if state is State.IDLE:
+            break
+    assert state is State.IDLE
+    assert engine.active_capturers == ()
+    assert music.volume == pytest.approx(1.0, abs=1e-9)
+
+
+def test_mic_in_use_mode_does_not_open_mic_stream_until_switched_to_always_vad(monkeypatch):
+    sd = FakeSD()
+    monkeypatch.setattr(ae, "_sounddevice", sd)
+    engine = DuckEngine(
+        Config(trigger_mode="mic_in_use"),
+        session_enumerator=FakeEnumerator(),
+        capture_enumerator=lambda: [],
+        mic=True,
+    )
+    engine.start()
+    try:
+        time.sleep(0.35)
+        assert sd.opened == 0, "mic_in_use 模式下不应打开麦克风流"
+
+        engine.apply_config(Config(trigger_mode="always_vad"))
+        wait_until(lambda: sd.opened == 1, 3.0, "切到 always_vad 后应打开麦克风流")
+        stream = sd.streams[-1]
+
+        engine.apply_config(Config(trigger_mode="mic_in_use"))
+        wait_until(lambda: stream.closed, 3.0, "切回 mic_in_use 后应关闭麦克风流")
+    finally:
+        engine.stop()
+
+
+def test_active_capture_triggers_filters_system_self_inactive_and_ignored():
+    cfg = Config(trigger_mode="mic_in_use", ignore_capture_processes=["HEX.EXE"])
+    sessions = [
+        ae.CaptureSession(pid=0, name="", active=True),
+        ae.CaptureSession(pid=100, name="python.exe", active=True),
+        ae.CaptureSession(pid=200, name="hex.exe", active=True),
+        ae.CaptureSession(pid=300, name="antigravity.exe", active=False),
+        ae.CaptureSession(pid=400, name="antigravity.exe", active=True),
+        ae.CaptureSession(pid=500, name="", active=True),
+    ]
+    triggers = ae.active_capture_triggers(sessions, cfg, self_pid=100)
+    assert [(s.pid, s.name) for s in triggers] == [
+        (400, "antigravity.exe"),
+        (500, ""),
+    ]

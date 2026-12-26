@@ -2,7 +2,11 @@
 ' Keep this file ASCII only. WSH reads .vbs in the system ANSI code page,
 ' so non-ASCII text here would be garbled.
 Option Explicit
-Dim shell
+Dim fso, shell, baseDir, pythonExe, mainPy
+Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
-shell.CurrentDirectory = "F:\Projects\mic-duck"
-shell.Run """F:\Projects\mic-duck\.venv\Scripts\pythonw.exe"" ""F:\Projects\mic-duck\main.py""", 0, False
+baseDir = fso.GetParentFolderName(WScript.ScriptFullName)
+pythonExe = baseDir & "\.venv\Scripts\pythonw.exe"
+mainPy = baseDir & "\main.py"
+shell.CurrentDirectory = baseDir
+shell.Run """" & pythonExe & """ """ & mainPy & """", 0, False

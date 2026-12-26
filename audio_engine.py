@@ -37,6 +37,7 @@ SAMPLE_RATE = 16000
 FRAME_SIZE = 480  # 30ms @ 16kHz
 VOICE_BAND_HZ = (300.0, 3400.0)
 MODES = ("music_only", "all_audio")
+TRIGGER_MODES = ("mic_in_use", "always_vad")
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -68,6 +69,7 @@ DEFAULT_EXCLUDE_PROCESSES = [
     "wemeetapp.exe",
     "Discord.exe",
 ]
+DEFAULT_IGNORE_CAPTURE_PROCESSES: list[str] = []
 
 
 def _is_number(value: Any) -> bool:
@@ -91,6 +93,9 @@ def _coerce_field(name: str, value: Any, default: Any, warnings: list[str]) -> A
     if name == "mode":
         mode = value.strip().lower() if isinstance(value, str) else ""
         return mode if mode in MODES else fallback()
+    if name == "trigger_mode":
+        trigger = value.strip().lower() if isinstance(value, str) else ""
+        return trigger if trigger in TRIGGER_MODES else fallback()
     if name == "duck_ratio":
         return float(value) if _is_number(value) and 0 < value <= 1 else fallback()
     if name in ("attack_ms", "release_delay_ms", "release_ms"):
@@ -99,7 +104,7 @@ def _coerce_field(name: str, value: Any, default: Any, warnings: list[str]) -> A
         return fallback()
     if name in ("rms_threshold", "voice_band_ratio_min"):
         return float(value) if _is_number(value) and 0 <= value <= 1 else fallback()
-    if name in ("music_processes", "exclude_processes"):
+    if name in ("music_processes", "exclude_processes", "ignore_capture_processes"):
         return _string_list(value) if isinstance(value, (list, tuple)) else fallback()
     return value
 
@@ -110,6 +115,7 @@ class Config:
 
     enabled: bool = True
     mode: str = "music_only"
+    trigger_mode: str = "mic_in_use"
     duck_ratio: float = 0.25
     attack_ms: int = 120
     release_delay_ms: int = 1500
@@ -121,6 +127,9 @@ class Config:
     )
     exclude_processes: list[str] = dataclasses.field(
         default_factory=lambda: list(DEFAULT_EXCLUDE_PROCESSES)
+    )
+    ignore_capture_processes: list[str] = dataclasses.field(
+        default_factory=lambda: list(DEFAULT_IGNORE_CAPTURE_PROCESSES)
     )
 
     @classmethod
@@ -182,14 +191,22 @@ MIN_VOICE_RMS = 0.0012
 SNR_MIN = 2.0
 
 
+def voice_band_rms(rms: float, band_ratio: float) -> float:
+    """300-3400Hz 人声频段的有效 RMS，剥离 0-300Hz 嗡声/低频震动对全频 RMS 的抬高。"""
+    return max(0.0, float(rms)) * math.sqrt(max(0.0, min(1.0, float(band_ratio))))
+
+
 def voice_rms_threshold(cfg: Config, noise_floor: float = 0.0) -> float:
     """判人声的 RMS 门槛：取配置值、绝对下限、底噪的 SNR_MIN 倍三者最大。"""
     return max(MIN_VOICE_RMS, float(noise_floor) * SNR_MIN, float(cfg.rms_threshold))
 
 
 def is_voice(rms: float, band_ratio: float, cfg: Config, noise_floor: float = 0.0) -> bool:
-    """双条件：音量明显高于环境底噪且能量集中在人声频段。"""
-    return rms >= voice_rms_threshold(cfg, noise_floor) and band_ratio >= cfg.voice_band_ratio_min
+    """双条件：人声频段能量明显高于环境人声频段底噪，且能量集中在人声频段。"""
+    return (
+        voice_band_rms(rms, band_ratio) >= voice_rms_threshold(cfg, noise_floor)
+        and band_ratio >= cfg.voice_band_ratio_min
+    )
 
 
 class NoiseFloorTracker:
@@ -449,6 +466,7 @@ _sounddevice: Any = None
 _comtypes: Any = None
 _audio_utilities: Any = None
 _enum_failure_logged = False
+_capture_enum_failure_logged = False
 
 
 def load_sounddevice() -> Any:
@@ -515,6 +533,76 @@ def default_session_enumerator() -> list[PycawSession]:
         except Exception:
             log.warning("跳过一个读不出基本信息的音频会话", exc_info=True)
     return sessions
+
+
+@dataclasses.dataclass(frozen=True)
+class CaptureSession:
+    """Windows WASAPI 录音端点上的一个音频会话（用于判断是否有软件正在使用麦克风）。"""
+
+    pid: int
+    name: str
+    active: bool
+
+
+def default_capture_enumerator() -> list[CaptureSession]:
+    """枚举所有活动录音端点上的音频会话。失败时只告警一次并返回 []，不抛。"""
+    global _capture_enum_failure_logged
+    try:
+        from comtypes import CLSCTX_ALL
+        from pycaw.constants import DEVICE_STATE, EDataFlow
+        from pycaw.pycaw import IAudioSessionControl2, IAudioSessionManager2
+        import psutil
+
+        enumerator = load_audio_utilities().GetDeviceEnumerator()
+        collection = enumerator.EnumAudioEndpoints(EDataFlow.eCapture.value, DEVICE_STATE.ACTIVE.value)
+        count = collection.GetCount()
+        sessions: list[CaptureSession] = []
+        for i in range(count):
+            dev = collection.Item(i)
+            iface = dev.Activate(IAudioSessionManager2._iid_, CLSCTX_ALL, None)
+            mgr = iface.QueryInterface(IAudioSessionManager2)
+            se = mgr.GetSessionEnumerator()
+            for j in range(se.GetCount()):
+                ctl = se.GetSession(j)
+                ctl2 = ctl.QueryInterface(IAudioSessionControl2)
+                pid = int(ctl2.GetProcessId())
+                active = int(ctl.GetState()) == 1
+                name = ""
+                if pid > 0:
+                    try:
+                        name = str(psutil.Process(pid).name() or "").strip().lower()
+                    except Exception:
+                        name = ""
+                sessions.append(CaptureSession(pid=pid, name=name, active=active))
+    except Exception as exc:
+        level = logging.DEBUG if _capture_enum_failure_logged else logging.WARNING
+        log.log(level, "枚举麦克风占用会话失败：%s", exc)
+        _capture_enum_failure_logged = True
+        return []
+    if _capture_enum_failure_logged:
+        _capture_enum_failure_logged = False
+        log.info("麦克风占用会话枚举已恢复")
+    return sessions
+
+
+def active_capture_triggers(
+    sessions: Iterable[CaptureSession],
+    cfg: Config,
+    *,
+    self_pid: Optional[int] = None,
+) -> list[CaptureSession]:
+    """筛选出真正触发压低的占麦会话：排除未激活、系统(pid=0)、本进程与忽略名单。"""
+    own = os.getpid() if self_pid is None else int(self_pid)
+    result: list[CaptureSession] = []
+    for session in sessions:
+        if not session.active:
+            continue
+        if session.pid == 0 or session.pid == own:
+            continue
+        if _matches(session.name, cfg.ignore_capture_processes):
+            continue
+        result.append(session)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -742,6 +830,7 @@ class DuckEngine:
 
     TICK_MS = 10.0
     REFRESH_INTERVAL_S = 1.0
+    CAPTURE_POLL_INTERVAL_S = 0.15
     FEATURE_STALE_S = 0.250
     MAX_STEP_S = 0.100
     MIC_RETRY_S = 5.0
@@ -752,6 +841,7 @@ class DuckEngine:
         cfg: Config,
         *,
         session_enumerator: Optional[Callable[[], Iterable[Session]]] = None,
+        capture_enumerator: Optional[Callable[[], Iterable[CaptureSession]]] = None,
         mic: bool = True,
         clock: Callable[[], float] = time.monotonic,
         on_event: Optional[Callable[[State, float, bool, float, float], None]] = None,
@@ -759,8 +849,11 @@ class DuckEngine:
         self._clock = clock
         self._mic = bool(mic)
         self._on_event = on_event
-        self._uses_com = session_enumerator is None
+        self._uses_com = (session_enumerator is None) or (capture_enumerator is None)
         self._controller = VolumeController(cfg, session_enumerator or default_session_enumerator)
+        self._capture_enumerator = capture_enumerator or default_capture_enumerator
+        self._next_capture_poll: Optional[float] = None
+        self._active_capturers: tuple[str, ...] = ()
         self._cfg = cfg
         self._enabled = bool(cfg.enabled)
         self._sm = _new_state_machine(cfg)
@@ -821,9 +914,15 @@ class DuckEngine:
 
     @property
     def voice(self) -> bool:
-        """最近一次迭代 VAD 的输出。"""
+        """最近一次迭代 VAD 或占麦检测的输出。"""
         with self._lock:
             return self._voice
+
+    @property
+    def active_capturers(self) -> tuple[str, ...]:
+        """当前触发压低的占麦进程名列表（仅 mic_in_use 模式下有值）。"""
+        with self._lock:
+            return self._active_capturers
 
     @property
     def last_features(self) -> Optional[tuple[float, float, float]]:
@@ -921,29 +1020,39 @@ class DuckEngine:
             self._apply_reconfigure(pending)
             self._reconfigure_done.set()
 
-        rms, band_ratio, fresh, frame_id = self._read_features(now)
-        if fresh:
-            if frame_id != self._last_feature_id:
-                # 每个音频帧（30ms）只推进一次 VAD，控制循环（10ms）中间的拍沿用上次结果
-                self._last_feature_id = frame_id
-                # 短时平滑：压掉音节间 30ms 级别的瞬时掉档，又不拖慢起压
-                self._smooth_rms = (
-                    rms if self._smooth_rms is None else self._smooth_rms + 0.5 * (rms - self._smooth_rms)
-                )
-                self._smooth_band = (
-                    band_ratio
-                    if self._smooth_band is None
-                    else self._smooth_band + 0.5 * (band_ratio - self._smooth_band)
-                )
-                candidate = is_voice(self._smooth_rms, self._smooth_band, self._cfg, self._noise.floor)
-                # 只有非人声帧会明显抬高底噪；人声帧只允许极慢爬升
-                self._noise.update(rms, voice=candidate)
-                voice = self._vad.push(candidate)
-            else:
-                voice = self._vad.voice
-        else:
-            voice = False
+        if self._cfg.trigger_mode == "mic_in_use":
+            if self._next_capture_poll is None or now >= self._next_capture_poll:
+                sessions = self._capture_enumerator()
+                triggers = active_capture_triggers(sessions, self._cfg)
+                self._active_capturers = tuple(s.name or f"pid:{s.pid}" for s in triggers)
+                self._next_capture_poll = now + self.CAPTURE_POLL_INTERVAL_S
+            voice = bool(self._active_capturers)
             self._vad.reset()
+        else:
+            self._active_capturers = ()
+            rms, band_ratio, fresh, frame_id = self._read_features(now)
+            if fresh:
+                if frame_id != self._last_feature_id:
+                    # 每个音频帧（30ms）只推进一次 VAD，控制循环（10ms）中间的拍沿用上次结果
+                    self._last_feature_id = frame_id
+                    # 短时平滑：压掉音节间 30ms 级别的瞬时掉档，又不拖慢起压
+                    self._smooth_rms = (
+                        rms if self._smooth_rms is None else self._smooth_rms + 0.5 * (rms - self._smooth_rms)
+                    )
+                    self._smooth_band = (
+                        band_ratio
+                        if self._smooth_band is None
+                        else self._smooth_band + 0.5 * (band_ratio - self._smooth_band)
+                    )
+                    candidate = is_voice(self._smooth_rms, self._smooth_band, self._cfg, self._noise.floor)
+                    # 只有非人声帧会明显抬高底噪；人声帧只允许极慢爬升
+                    self._noise.update(voice_band_rms(rms, band_ratio), voice=candidate)
+                    voice = self._vad.push(candidate)
+                else:
+                    voice = self._vad.voice
+            else:
+                voice = False
+                self._vad.reset()
         self._voice = voice
         dt_ms = self._step_dt_ms(now)
 
@@ -1039,6 +1148,8 @@ class DuckEngine:
         self._last_feature_id = None
         self._last_applied = None
         self._next_refresh = None
+        self._next_capture_poll = None
+        self._active_capturers = ()
         self._last_event_key = None  # 强制下一次 _emit_event 通知界面（例如暂停后图标要变灰）
 
     # -- 事件 ------------------------------------------------------------
@@ -1099,13 +1210,19 @@ class DuckEngine:
     def _capture_loop(self) -> None:
         log.info("采集线程启动")
         next_try: Optional[float] = None
-        try:
-            sd = load_sounddevice()
-        except Exception as exc:
-            self._set_capture_error(f"无法加载 sounddevice：{exc}")
-            log.error("采集线程退出：%s", exc)
-            return
+        sd: Any = None
         while not self._stop_event.is_set():
+            if self.cfg.trigger_mode != "always_vad":
+                self._set_capture_error(None)
+                self._stop_event.wait(0.25)
+                continue
+            if sd is None:
+                try:
+                    sd = load_sounddevice()
+                except Exception as exc:
+                    self._set_capture_error(f"无法加载 sounddevice：{exc}")
+                    log.error("采集线程退出：%s", exc)
+                    return
             now = self._clock()
             if next_try is not None and now < next_try:
                 self._stop_event.wait(min(0.25, next_try - now))
@@ -1132,12 +1249,17 @@ class DuckEngine:
             finally:
                 if stream is not None:
                     _close_quietly(stream)
-            next_try = self._clock() + self.MIC_RETRY_S
+            if self.cfg.trigger_mode == "always_vad":
+                next_try = self._clock() + self.MIC_RETRY_S
+            else:
+                next_try = None
         log.info("采集线程退出")
 
     def _watch_stream(self) -> None:
-        """流打开后守着它：停止信号到来就返回；长时间没有数据（设备被拔、被独占）就抛错触发重开。"""
+        """流打开后守着它：停止信号到来或切回 mic_in_use 就返回；长时间没有数据就抛错触发重开。"""
         while not self._stop_event.wait(0.5):
+            if self.cfg.trigger_mode != "always_vad":
+                return
             with self._feat_lock:
                 last_frame = self._last_frame_ts
                 callback_error = self._callback_error

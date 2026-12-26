@@ -29,8 +29,13 @@ TRAY_NAME = "micduck"
 MUTEX_NAME = r"Local\MicDuck.SingleInstance"
 ENV_CONFIG = "MIC_DUCK_CONFIG"
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
+LOCAL_CONFIG_PATH = BASE_DIR / "config.local.json"
 LOG_PATH = BASE_DIR / "scratch" / "mic-duck.log"
 
 STATE_LABELS = {
@@ -40,6 +45,7 @@ STATE_LABELS = {
     State.RELEASING: "恢复中",
 }
 MODE_LABELS = {"music_only": "仅音乐软件", "all_audio": "全部音频"}
+TRIGGER_MODE_LABELS = {"mic_in_use": "仅在软件用麦时", "always_vad": "始终监听人声"}
 
 ICON_COLORS = {
     "listening": (63, 185, 80),
@@ -135,13 +141,34 @@ def setup_logging(*, console: bool) -> None:
         stream_handler.setFormatter(formatter)
         root.addHandler(stream_handler)
 
+    def _log_unhandled(exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        log.critical("主线程未捕获异常", exc_info=(exc_type, exc_value, exc_tb))
+
+    def _log_thread_unhandled(args: Any) -> None:
+        if issubclass(args.exc_type, KeyboardInterrupt):
+            return
+        thread_name = args.thread.name if args.thread is not None else "unknown"
+        log.critical(
+            "线程 %s 未捕获异常", thread_name, exc_info=(args.exc_type, args.exc_value, args.exc_traceback)
+        )
+
+    sys.excepthook = _log_unhandled
+    threading.excepthook = _log_thread_unhandled
+
 
 def resolve_config_path(cli_path: Optional[str]) -> Path:
-    """命令行 --config 优先，其次环境变量 MIC_DUCK_CONFIG，最后 main.py 同目录的 config.json。"""
+    """优先级：命令行 --config > 环境变量 MIC_DUCK_CONFIG > config.local.json（若存在）> config.json。"""
     if cli_path:
         return Path(cli_path).absolute()
     from_env = os.environ.get(ENV_CONFIG)
-    return Path(from_env).absolute() if from_env else DEFAULT_CONFIG_PATH
+    if from_env:
+        return Path(from_env).absolute()
+    if LOCAL_CONFIG_PATH.exists():
+        return LOCAL_CONFIG_PATH
+    return DEFAULT_CONFIG_PATH
 
 
 def load_config_for_start(cfg_path: Path) -> tuple[Config, list[str]]:
@@ -240,6 +267,7 @@ def run_check(cfg_path: Path) -> int:
     for notice in notices:
         print(f"    提示: {notice}")
     print(f"    模式: {cfg.mode}（{MODE_LABELS.get(cfg.mode, cfg.mode)}）    启用: {'是' if cfg.enabled else '否（已暂停）'}")
+    print(f"    触发方式: {cfg.trigger_mode}（{TRIGGER_MODE_LABELS.get(cfg.trigger_mode, cfg.trigger_mode)}）    忽略占麦进程: {', '.join(cfg.ignore_capture_processes) or '(无)'}")
     print(f"    灵敏度阈值 rms_threshold: {cfg.rms_threshold}    频段占比阈值 voice_band_ratio_min: {cfg.voice_band_ratio_min}")
     print(f"    压低比例 duck_ratio: {cfg.duck_ratio}（说话时保留原音量的 {cfg.duck_ratio * 100:.0f}%）")
     print(f"    压低用时 {cfg.attack_ms}ms / 静默保持 {cfg.release_delay_ms}ms / 恢复用时 {cfg.release_ms}ms")
@@ -268,6 +296,24 @@ def run_check(cfg_path: Path) -> int:
                     f"    {display:<30} pid={session.pid:<6} {state:<8} "
                     f"音量={volume:5.1f}%  静音={muted}  匹配={_match_label(session.name, cfg)}"
                 )
+            capture_sessions = audio_engine.default_capture_enumerator()
+            ignore_set = {str(item).strip().lower() for item in cfg.ignore_capture_processes}
+            own_pid = os.getpid()
+            print(f"当前麦克风占用会话 ({len(capture_sessions)} 个):")
+            for cap in capture_sessions:
+                display = cap.name or "(系统)"
+                cap_state = "active" if cap.active else "inactive"
+                if not cap.active:
+                    tag = "未激活"
+                elif cap.pid == 0:
+                    tag = "系统"
+                elif cap.pid == own_pid:
+                    tag = "本进程"
+                elif cap.name in ignore_set:
+                    tag = "已忽略"
+                else:
+                    tag = "触发"
+                print(f"    {display:<30} pid={cap.pid:<6} {cap_state:<8} 状态={tag}")
             # 离开 with 之前先放掉 COM 指针
             del sessions, raw_sessions
     except Exception as exc:
@@ -284,13 +330,20 @@ def run_check(cfg_path: Path) -> int:
 
 
 def _format_status_line(engine: DuckEngine) -> str:
+    state = engine.state
+    if engine.cfg.trigger_mode == "mic_in_use":
+        capturers = ",".join(engine.active_capturers) if engine.active_capturers else "无"
+        return (
+            f"[{time.strftime('%H:%M:%S')}] 触发=软件用麦 占麦={capturers} "
+            f"状态={state.name}({STATE_LABELS[state]}) "
+            f"factor={engine.factor:.3f} 受控会话={len(engine.controller.cached)}"
+        )
     features = engine.last_features
     if features is None:
         rms_text, band_text, extra = "-", "-", "  (还没收到麦克风数据)"
     else:
         rms_text, band_text = f"{features[0]:.4f}", f"{features[1]:.2f}"
         extra = "  (麦克风数据已过期)" if features[2] > engine.FEATURE_STALE_S else ""
-    state = engine.state
     return (
         f"[{time.strftime('%H:%M:%S')}] rms={rms_text} 频段={band_text} "
         f"判定={'是' if engine.voice else '否'} 状态={state.name}({STATE_LABELS[state]}) "
@@ -325,7 +378,7 @@ def run_console(cfg_path: Path) -> int:
     engine = DuckEngine(cfg, mic=True, on_event=on_event)
     handle = audio_engine.register_restore(engine)
     emit(
-        f"MicDuck 控制台模式  配置: {cfg_path}  模式: {cfg.mode}  灵敏度: {cfg.rms_threshold}  "
+        f"MicDuck 控制台模式  配置: {cfg_path}  模式: {cfg.mode}  触发方式: {cfg.trigger_mode}  灵敏度: {cfg.rms_threshold}  "
         f"频段阈值: {cfg.voice_band_ratio_min}  压低比例: {cfg.duck_ratio}  启用: {cfg.enabled}"
     )
     for notice in notices:
@@ -404,12 +457,17 @@ class TrayApp:
         notices: Iterable[str] = (),
         *,
         session_enumerator: Optional[Callable[[], Iterable[Any]]] = None,
+        capture_enumerator: Optional[Callable[[], Iterable[Any]]] = None,
     ) -> None:
         self.cfg_path = cfg_path
         self.cfg = cfg
         self.notices = list(notices)
         self.engine = DuckEngine(
-            cfg, session_enumerator=session_enumerator, mic=True, on_event=self.on_engine_event
+            cfg,
+            session_enumerator=session_enumerator,
+            capture_enumerator=capture_enumerator,
+            mic=True,
+            on_event=self.on_engine_event,
         )
         self.icon: Any = None
         self._icons = {kind: render_icon(kind) for kind in ICON_KINDS}
@@ -544,6 +602,13 @@ def build_menu(app: TrayApp) -> Any:
             pystray.Menu(
                 single_choice("仅音乐软件", "mode", "music_only", lambda: app.cfg.mode == "music_only"),
                 single_choice("全部音频", "mode", "all_audio", lambda: app.cfg.mode == "all_audio"),
+            ),
+        ),
+        pystray.MenuItem(
+            "触发方式",
+            pystray.Menu(
+                single_choice("仅在软件用麦时（推荐）", "trigger_mode", "mic_in_use", lambda: app.cfg.trigger_mode == "mic_in_use"),
+                single_choice("始终监听人声", "trigger_mode", "always_vad", lambda: app.cfg.trigger_mode == "always_vad"),
             ),
         ),
         pystray.MenuItem(

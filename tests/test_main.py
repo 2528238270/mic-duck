@@ -51,7 +51,13 @@ class RecordingIcon:
 
 
 def make_app(tmp_path: Path, cfg: Config | None = None) -> main.TrayApp:
-    return main.TrayApp(tmp_path / "config.json", cfg or Config(), ["启动提示"], session_enumerator=lambda: [])
+    return main.TrayApp(
+        tmp_path / "config.json",
+        cfg or Config(),
+        ["启动提示"],
+        session_enumerator=lambda: [],
+        capture_enumerator=lambda: [],
+    )
 
 
 def find_item(menu, text: str):
@@ -81,6 +87,7 @@ def test_build_menu_has_every_required_item(tmp_path):
     assert [item.text for item in menu] == [
         "启用（说话时自动压低）",
         "模式",
+        "触发方式",
         "灵敏度",
         "压低比例",
         "- - - -",
@@ -90,18 +97,24 @@ def test_build_menu_has_every_required_item(tmp_path):
         "退出",
     ]
     assert submenu_texts(menu, "模式") == ["仅音乐软件", "全部音频"]
+    assert submenu_texts(menu, "触发方式") == ["仅在软件用麦时（推荐）", "始终监听人声"]
     assert submenu_texts(menu, "灵敏度") == ["高（0.002）", "中（0.003）", "低（0.006）"]
     assert submenu_texts(menu, "压低比例") == ["压到 15%", "压到 25%", "压到 40%"]
 
     enable = find_item(menu, "启用（说话时自动压低）")
     assert enable.checked is True and enable.radio is False  # 开关用勾选
 
-    # 多选一用子菜单 + 单选勾；默认配置下勾的是 仅音乐软件 / 中 / 25%
-    for title in ("模式", "灵敏度", "压低比例"):
+    # 多选一用子菜单 + 单选勾；默认配置下勾的是 仅音乐软件 / 仅在软件用麦时（推荐） / 中 / 25%
+    for title in ("模式", "触发方式", "灵敏度", "压低比例"):
         items = list(find_item(menu, title).submenu)
         assert all(item.radio is True for item in items)
         checked = [item.text for item in items if item.checked]
-        assert checked == {"模式": ["仅音乐软件"], "灵敏度": ["中（0.003）"], "压低比例": ["压到 25%"]}[title]
+        assert checked == {
+            "模式": ["仅音乐软件"],
+            "触发方式": ["仅在软件用麦时（推荐）"],
+            "灵敏度": ["中（0.003）"],
+            "压低比例": ["压到 25%"],
+        }[title]
 
 
 def test_menu_actions_apply_to_engine_and_write_back_config(tmp_path):
@@ -117,8 +130,20 @@ def test_menu_actions_apply_to_engine_and_write_back_config(tmp_path):
 
     find_item(find_item(menu, "灵敏度").submenu, "高（0.002）")(icon)
     find_item(find_item(menu, "模式").submenu, "全部音频")(icon)
-    assert (app.cfg.rms_threshold, app.cfg.mode, app.cfg.duck_ratio) == (0.002, "all_audio", 0.15)
-    assert (app.engine.cfg.rms_threshold, app.engine.cfg.mode) == (0.002, "all_audio")
+    find_item(find_item(menu, "触发方式").submenu, "始终监听人声")(icon)
+    assert (app.cfg.rms_threshold, app.cfg.mode, app.cfg.trigger_mode, app.cfg.duck_ratio) == (
+        0.002,
+        "all_audio",
+        "always_vad",
+        0.15,
+    )
+    assert (app.engine.cfg.rms_threshold, app.engine.cfg.mode, app.engine.cfg.trigger_mode) == (
+        0.002,
+        "all_audio",
+        "always_vad",
+    )
+    assert find_item(find_item(menu, "触发方式").submenu, "始终监听人声").checked is True
+    assert find_item(find_item(menu, "触发方式").submenu, "仅在软件用麦时（推荐）").checked is False
     assert find_item(find_item(menu, "灵敏度").submenu, "高（0.002）").checked is True
     assert find_item(find_item(menu, "灵敏度").submenu, "中（0.003）").checked is False
     assert find_item(find_item(menu, "模式").submenu, "仅音乐软件").checked is False
@@ -181,7 +206,7 @@ def test_render_icon_is_a_centered_dot_with_dark_outline(kind, color):
 
 
 def test_icon_kind_follows_engine_state(tmp_path):
-    app = make_app(tmp_path)
+    app = make_app(tmp_path, cfg=Config(trigger_mode="always_vad"))
     engine = app.engine
     assert app.current_kind() == "listening"
 
@@ -221,11 +246,16 @@ def test_refresh_icon_only_touches_the_tray_when_its_window_is_ready(tmp_path):
     app.engine.stop()
 
 
-def test_resolve_config_path_precedence(monkeypatch):
+def test_resolve_config_path_precedence(tmp_path, monkeypatch):
     monkeypatch.delenv(main.ENV_CONFIG, raising=False)
+    local_cfg = tmp_path / "config.local.json"
+    monkeypatch.setattr(main, "LOCAL_CONFIG_PATH", local_cfg)
     assert main.DEFAULT_CONFIG_PATH == main.BASE_DIR / "config.json"
     assert main.BASE_DIR == Path(__file__).resolve().parents[1]
     assert main.resolve_config_path(None) == main.DEFAULT_CONFIG_PATH
+
+    local_cfg.write_text("{}", encoding="utf-8")
+    assert main.resolve_config_path(None) == local_cfg
 
     monkeypatch.setenv(main.ENV_CONFIG, r"C:\tmp\mic-duck-env.json")
     assert main.resolve_config_path(None) == Path(r"C:\tmp\mic-duck-env.json").absolute()
@@ -303,7 +333,13 @@ def test_tray_run_starts_engine_updates_icon_and_cleans_up(tmp_path, monkeypatch
     FakePystrayIcon.instances.clear()
     signals_before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
 
-    app = main.TrayApp(tmp_path / "config.json", Config(), ["配置提示A"], session_enumerator=lambda: [])
+    app = main.TrayApp(
+        tmp_path / "config.json",
+        Config(),
+        ["配置提示A"],
+        session_enumerator=lambda: [],
+        capture_enumerator=lambda: [],
+    )
     assert app.run() == 0
 
     (icon,) = FakePystrayIcon.instances
@@ -333,7 +369,12 @@ def test_tray_run_stops_engine_even_when_the_icon_loop_crashes(tmp_path, monkeyp
     monkeypatch.setattr(audio_engine, "_sounddevice", FakeSD())
     signals_before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
 
-    app = main.TrayApp(tmp_path / "config.json", Config(), session_enumerator=lambda: [])
+    app = main.TrayApp(
+        tmp_path / "config.json",
+        Config(),
+        session_enumerator=lambda: [],
+        capture_enumerator=lambda: [],
+    )
     with pytest.raises(RuntimeError, match="托盘消息循环炸了"):
         app.run()
     assert not app.engine._control_thread.is_alive()
@@ -353,6 +394,7 @@ def test_run_console_prints_status_and_exits_cleanly_on_ctrl_c(tmp_path, monkeyp
             self.state, self.factor, self.voice = State.IDLE, 1.0, False
             self.last_features = (0.0123, 0.4567, 0.01)
             self.capture_error = None
+            self.active_capturers = ()
             self.controller = types.SimpleNamespace(cached={1: 0.6})
             engines.append(self)
 
@@ -374,6 +416,7 @@ def test_run_console_prints_status_and_exits_cleanly_on_ctrl_c(tmp_path, monkeyp
     monkeypatch.setattr(main.time, "sleep", sleep_then_interrupt)
     signals_before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
 
+    Config(trigger_mode="always_vad").save(tmp_path / "config.json")
     assert main.run_console(tmp_path / "config.json") == 0
 
     (engine,) = engines
@@ -384,3 +427,25 @@ def test_run_console_prints_status_and_exits_cleanly_on_ctrl_c(tmp_path, monkeyp
     assert err.count("rms=0.0123 频段=0.46 判定=否 状态=IDLE(监听) factor=1.000 受控会话=1") == 1
     assert "收到 Ctrl+C" in err
     assert {sig: signal.getsignal(sig) for sig in signals_before} == signals_before
+
+
+def test_format_status_line_in_mic_in_use_mode():
+    engine = types.SimpleNamespace(
+        cfg=Config(trigger_mode="mic_in_use"),
+        state=State.IDLE,
+        factor=1.0,
+        active_capturers=(),
+        controller=types.SimpleNamespace(cached={}),
+    )
+    idle_line = main._format_status_line(engine)
+    assert "触发=软件用麦 占麦=无" in idle_line
+    assert "状态=IDLE(监听)" in idle_line
+
+    engine.active_capturers = ("antigravity.exe",)
+    engine.state = State.HOLD
+    engine.factor = 0.25
+    engine.controller.cached = {1: 0.7}
+    active_line = main._format_status_line(engine)
+    assert "触发=软件用麦 占麦=antigravity.exe" in active_line
+    assert "状态=HOLD(保持压低)" in active_line
+    assert "factor=0.250 受控会话=1" in active_line

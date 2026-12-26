@@ -1,6 +1,7 @@
 {
   "enabled": true,
   "mode": "music_only",
+  "trigger_mode": "mic_in_use",
   "duck_ratio": 0.25,
   "attack_ms": 120,
   "release_delay_ms": 1500,
@@ -29,5 +30,6 @@
     "Feishu.exe",
     "wemeetapp.exe",
     "Discord.exe"
-  ]
+  ],
+  "ignore_capture_processes": []
 }
