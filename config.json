@@ -1,0 +1,33 @@
+{
+  "enabled": true,
+  "mode": "music_only",
+  "duck_ratio": 0.25,
+  "attack_ms": 120,
+  "release_delay_ms": 1500,
+  "release_ms": 600,
+  "rms_threshold": 0.003,
+  "voice_band_ratio_min": 0.35,
+  "music_processes": [
+    "cloudmusic.exe",
+    "QQMusic.exe",
+    "Spotify.exe",
+    "KuGou.exe",
+    "Kuwo.exe",
+    "AppleMusic.exe",
+    "Music.UI.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe"
+  ],
+  "exclude_processes": [
+    "python.exe",
+    "pythonw.exe",
+    "Teams.exe",
+    "Zoom.exe",
+    "WeChat.exe",
+    "DingTalk.exe",
+    "Feishu.exe",
+    "wemeetapp.exe",
+    "Discord.exe"
+  ]
+}
