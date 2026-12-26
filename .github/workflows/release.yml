@@ -42,6 +42,7 @@ jobs:
           Copy-Item dist/MicDuck.exe dist/package/MicDuck.exe
           Copy-Item config.json dist/package/config.json
           Copy-Item README.md dist/package/README.md
+          Copy-Item README.zh-CN.md dist/package/README.zh-CN.md
           Compress-Archive -Path dist/package/* -DestinationPath dist/MicDuck-win64.zip -Force
 
       - name: Upload build artifact
